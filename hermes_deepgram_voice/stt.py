@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import mimetypes
+import logging
 from pathlib import Path
 from typing import Any
 
@@ -11,8 +12,28 @@ from agent.transcription_provider import TranscriptionProvider
 from .config import bool_param, get_env, positive_timeout, provider_config
 from .http import error_detail, post
 
+logger = logging.getLogger(__name__)
 DEFAULT_MODEL = "nova-3"
 DEFAULT_BASE_URL = "https://api.deepgram.com/v1"
+
+
+def _mean_word_confidence(payload: dict[str, Any]) -> float | None:
+    """Mean per-word confidence across channels; None when no word scores exist."""
+    scores: list[float] = []
+    channels = payload.get("results", {}).get("channels", [])
+    if not isinstance(channels, list):
+        return None
+    for channel in channels:
+        if not isinstance(channel, dict):
+            continue
+        alternatives = channel.get("alternatives", [])
+        first = alternatives[0] if alternatives and isinstance(alternatives[0], dict) else {}
+        for word in first.get("words", []) or []:
+            if isinstance(word, dict) and isinstance(word.get("confidence"), (int, float)):
+                scores.append(float(word["confidence"]))
+    if not scores:
+        return None
+    return sum(scores) / len(scores)
 
 
 def extract_transcript(payload: dict[str, Any]) -> str:
@@ -117,9 +138,38 @@ class DeepgramSTTProvider(TranscriptionProvider):
                 return self._error(
                     f"Deepgram STT API error (HTTP {response.status_code}): {detail}"
                 )
-            transcript = extract_transcript(response.json())
+            payload = response.json()
+            transcript = extract_transcript(payload)
             if not transcript:
                 return self._error("Deepgram STT returned an empty transcript")
+
+            # Anti-hallucination / background-noise gate: drop transcripts whose mean
+            # per-word confidence falls under ``stt.deepgram.min_confidence`` (default
+            # 0.85; <=0 disables). Distant/background chatter transcribes with low word
+            # scores, so this rejects it as ``no_speech`` instead of feeding the agent
+            # a confident-sounding fabrication.
+            try:
+                min_conf = float(config.get("min_confidence", 0.85))
+            except (TypeError, ValueError):
+                min_conf = 0.85
+            if min_conf > 0:
+                mean_conf = _mean_word_confidence(payload)
+                if mean_conf is not None and mean_conf < min_conf:
+                    logger.info(
+                        "Deepgram STT confidence gate: rejecting transcript "
+                        "(mean word conf %.3f < %.3f): %r",
+                        mean_conf, min_conf, transcript,
+                    )
+                    return {
+                        "success": False,
+                        "transcript": "",
+                        "provider": self.name,
+                        "no_speech": True,
+                        "error": (
+                            "Deepgram STT returned low-confidence transcript "
+                            f"({mean_conf:.3f} < {min_conf:.3f})"
+                        ),
+                    }
             return {"success": True, "transcript": transcript, "provider": self.name}
         except (OSError, ValueError, TypeError) as exc:
             return self._error(f"Deepgram STT transcription failed: {exc}")
